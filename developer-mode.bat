@@ -26,6 +26,9 @@ if errorlevel 1 (
   exit /b 1
 )
 
+set "LOCAL_IPV4="
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -ExpandProperty IPAddress -First 1)"`) do set "LOCAL_IPV4=%%I"
+
 where adb >nul 2>nul
 if errorlevel 1 (
   echo [WARN] adb not found. Skipping USB port forwarding.
@@ -50,9 +53,15 @@ echo [DEV] Opening Bridge Server window on port 8080...
 start "Bridge Server (dev)" cmd /k "cd /d ""%SERVER_DIR%"" && set PORT=8080 && npm run dev"
 
 echo [DEV] Opening Expo window on port 8081...
-start "Expo (dev)" cmd /k "cd /d ""%APP_DIR%"" && npx expo start --port 8081 --clear"
+start "Expo (dev)" cmd /k "cd /d ""%APP_DIR%"" && npx expo start --tunnel --port 8081 --clear"
 
 echo [DEV] Started.
-echo [DEV] If you are USB-only, you can use 127.0.0.1 in the app.
+echo [DEV] Expo Go is starting in tunnel mode.
+echo [DEV] Bridge URL for USB testing: http://127.0.0.1:8080
+if defined LOCAL_IPV4 (
+  echo [DEV] Bridge URL for LAN testing: http://%LOCAL_IPV4%:8080
+) else (
+  echo [DEV] Bridge LAN IP could not be detected automatically.
+)
 
 endlocal

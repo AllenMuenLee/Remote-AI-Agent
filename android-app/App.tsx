@@ -34,7 +34,7 @@ type Project = {
 };
 
 type LinkedDevice = {
-  ip: string;
+  address: string;
   remembered: boolean;
   lastLinkedAt: number;
 };
@@ -45,12 +45,47 @@ const STORAGE_DEVICE_ID_KEY = '@bridge/device_id';
 const STORAGE_REMEMBERED_KEY = '@bridge/remembered';
 const STORAGE_LINK_HISTORY_KEY = '@bridge/link_history';
 const IPV4_REGEX = /^\d{1,3}(\.\d{1,3}){3}$/;
+const HOSTNAME_REGEX = /^(localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)$/;
 const ANSI_ESCAPE_REGEX =
   /[\u001B\u009B][[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[a-zA-Z\d]*)*)?\u0007|(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~])/g;
 const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 
 const toWsUrl = (httpUrl: string) =>
   httpUrl.replace(/^https:\/\//, 'wss://').replace(/^http:\/\//, 'ws://');
+
+const normalizeServerAddress = (input: string): string => {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    if (IPV4_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+
+    if (HOSTNAME_REGEX.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+
+    return '';
+  }
+};
+
+const buildBaseUrl = (address: string): string => {
+  if (/^https?:\/\//i.test(address)) {
+    return address.replace(/\/+$/, '');
+  }
+
+  if (IPV4_REGEX.test(address)) {
+    return `http://${address}:8080`;
+  }
+
+  return `https://${address}`;
+};
 
 class ApiRequestError extends Error {
   status?: number;
@@ -123,20 +158,35 @@ const parseLinkedDevices = (raw: string | null): LinkedDevice[] => {
   }
 
   try {
-    const parsed = JSON.parse(raw) as Array<Partial<LinkedDevice>>;
+    const parsed = JSON.parse(raw) as Array<Partial<LinkedDevice> & { ip?: string }>;
     if (!Array.isArray(parsed)) {
       return [];
     }
 
     const devices = parsed
-      .filter((item) => typeof item.ip === 'string' && IPV4_REGEX.test(item.ip.trim()))
       .map((item) => ({
-        ip: item.ip!.trim(),
+        rawAddress:
+          typeof item.address === 'string'
+            ? item.address
+            : typeof item.ip === 'string'
+              ? item.ip
+              : '',
         remembered: item.remembered === true,
         lastLinkedAt:
           typeof item.lastLinkedAt === 'number' && Number.isFinite(item.lastLinkedAt)
             ? item.lastLinkedAt
             : 0,
+      }))
+      .map((item) => ({
+        address: normalizeServerAddress(item.rawAddress),
+        remembered: item.remembered,
+        lastLinkedAt: item.lastLinkedAt,
+      }))
+      .filter((item) => item.address.length > 0)
+      .map((item) => ({
+        address: item.address,
+        remembered: item.remembered,
+        lastLinkedAt: item.lastLinkedAt,
       }))
       .sort((a, b) => b.lastLinkedAt - a.lastLinkedAt);
 
@@ -147,7 +197,7 @@ const parseLinkedDevices = (raw: string | null): LinkedDevice[] => {
 };
 
 const mergeLinkedDevices = (current: LinkedDevice[], next: LinkedDevice): LinkedDevice[] => {
-  const deduped = current.filter((item) => item.ip !== next.ip);
+  const deduped = current.filter((item) => item.address !== next.address);
   return [next, ...deduped].slice(0, 20);
 };
 
@@ -214,15 +264,15 @@ export default function App() {
     await AsyncStorage.setItem(STORAGE_LINK_HISTORY_KEY, JSON.stringify(devices));
   };
 
-  const upsertLinkedDevice = async (nextIp: string, remembered: boolean): Promise<LinkedDevice[]> => {
-    const normalizedIp = nextIp.trim();
-    if (!IPV4_REGEX.test(normalizedIp)) {
+  const upsertLinkedDevice = async (nextAddress: string, remembered: boolean): Promise<LinkedDevice[]> => {
+    const normalizedAddress = normalizeServerAddress(nextAddress);
+    if (!normalizedAddress) {
       return linkedDevices;
     }
 
     const current = await loadLinkedDevices();
     const updated = mergeLinkedDevices(current, {
-      ip: normalizedIp,
+      address: normalizedAddress,
       remembered,
       lastLinkedAt: Date.now(),
     });
@@ -230,20 +280,20 @@ export default function App() {
     return updated;
   };
 
-  const loginWithRememberedDevice = async (targetIp: string): Promise<boolean> => {
-    const normalizedIp = targetIp.trim();
-    if (!IPV4_REGEX.test(normalizedIp)) {
-      setErrorText('Invalid saved IP address');
+  const loginWithRememberedDevice = async (targetAddress: string): Promise<boolean> => {
+    const normalizedAddress = normalizeServerAddress(targetAddress);
+    if (!normalizedAddress) {
+      setErrorText('Invalid saved server address');
       return false;
     }
 
     setErrorText('');
     setIsPairing(true);
-    setConnectingDeviceIp(normalizedIp);
+    setConnectingDeviceIp(normalizedAddress);
 
     try {
       const currentDeviceId = deviceId || (await ensureDeviceIdentity());
-      const nextBaseUrl = `http://${normalizedIp}:8080`;
+      const nextBaseUrl = buildBaseUrl(normalizedAddress);
       const pairResponse = await fetch(`${nextBaseUrl}/api/pair/remembered`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -251,11 +301,11 @@ export default function App() {
       });
 
       if (!pairResponse.ok) {
-        await upsertLinkedDevice(normalizedIp, false);
+        await upsertLinkedDevice(normalizedAddress, false);
         await AsyncStorage.setItem(STORAGE_REMEMBERED_KEY, '0');
-        await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, normalizedIp);
+        await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, normalizedAddress);
         setIsDeviceRemembered(false);
-        setIp(normalizedIp);
+        setIp(normalizedAddress);
         setPin('');
         setErrorText('Saved device login failed. Enter PIN to pair.');
         return false;
@@ -266,11 +316,11 @@ export default function App() {
         throw new Error('No token returned');
       }
 
-      await completeLogin(nextBaseUrl, pairData.token, normalizedIp, true);
+      await completeLogin(nextBaseUrl, pairData.token, normalizedAddress, true);
       return true;
     } catch (error) {
       const typedError = toApiRequestError(error);
-      setIp(normalizedIp);
+      setIp(normalizedAddress);
       setPin('');
       setErrorText(typedError.message);
       return false;
@@ -314,12 +364,12 @@ export default function App() {
 
         const savedHistory = parseLinkedDevices(savedHistoryRaw);
         const remembered = rememberedFlag === '1';
-        const normalizedIp = savedIp && savedIp.trim().length > 0 ? savedIp.trim() : '';
-        const hasLegacyIp = IPV4_REGEX.test(normalizedIp);
+        const normalizedIp = savedIp && savedIp.trim().length > 0 ? normalizeServerAddress(savedIp) : '';
+        const hasLegacyIp = normalizedIp.length > 0;
         let history = savedHistory;
         if (hasLegacyIp) {
           history = mergeLinkedDevices(history, {
-            ip: normalizedIp,
+            address: normalizedIp,
             remembered,
             lastLinkedAt: Date.now(),
           });
@@ -332,7 +382,7 @@ export default function App() {
 
         await ensureDeviceIdentity();
         const rememberedDevice = history.find((item) => item.remembered);
-        const fallbackIp = rememberedDevice?.ip ?? history[0]?.ip ?? DEFAULT_IP;
+        const fallbackIp = rememberedDevice?.address ?? history[0]?.address ?? DEFAULT_IP;
         if (!cancelled) {
           setIp(fallbackIp);
           setIsDeviceRemembered(rememberedDevice !== undefined);
@@ -342,7 +392,7 @@ export default function App() {
         }
 
         if (!cancelled && rememberedDevice) {
-          await loginWithRememberedDevice(rememberedDevice.ip);
+          await loginWithRememberedDevice(rememberedDevice.address);
         }
       } catch {
         if (!cancelled) {
@@ -416,8 +466,9 @@ export default function App() {
     const trimmedIp = ip.trim();
     const trimmedPin = pin.trim();
 
-    if (!IPV4_REGEX.test(trimmedIp)) {
-      setErrorText('Enter full laptop IPv4 address, e.g. 192.168.1.100');
+    const normalizedAddress = normalizeServerAddress(trimmedIp);
+    if (!normalizedAddress) {
+      setErrorText('Enter a server address, e.g. 192.168.1.100 or https://your-ngrok-url.ngrok-free.app');
       return;
     }
 
@@ -426,7 +477,7 @@ export default function App() {
       return;
     }
 
-    const nextBaseUrl = `http://${trimmedIp}:8080`;
+    const nextBaseUrl = buildBaseUrl(normalizedAddress);
     setErrorText('');
     setIsPairing(true);
 
@@ -448,7 +499,7 @@ export default function App() {
         throw new Error('No token returned');
       }
 
-      await completeLogin(nextBaseUrl, pairData.token, trimmedIp, false);
+      await completeLogin(nextBaseUrl, pairData.token, normalizedAddress, false);
     } catch (error) {
       const typedError = toApiRequestError(error);
       setErrorText(typedError.message);
@@ -458,18 +509,18 @@ export default function App() {
   };
 
   const usePastLinkedDevice = async (linkedDevice: LinkedDevice) => {
-    setIp(linkedDevice.ip);
+    setIp(linkedDevice.address);
     if (linkedDevice.remembered) {
-      await loginWithRememberedDevice(linkedDevice.ip);
+      await loginWithRememberedDevice(linkedDevice.address);
       return;
     }
 
-    await upsertLinkedDevice(linkedDevice.ip, false);
-    await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, linkedDevice.ip);
+    await upsertLinkedDevice(linkedDevice.address, false);
+    await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, linkedDevice.address);
     await AsyncStorage.setItem(STORAGE_REMEMBERED_KEY, '0');
     setIsDeviceRemembered(false);
     setPin('');
-    setErrorText(`Selected ${linkedDevice.ip}. Enter PIN to continue.`);
+    setErrorText(`Selected ${linkedDevice.address}. Enter PIN to continue.`);
   };
 
   const connectWebSocket = (sessionId: string, nextWsBaseUrl: string, nextToken: string) => {
@@ -486,6 +537,13 @@ export default function App() {
           setTerminalOutput((prev) => prev + cleanedChunk);
         }
       }
+    };
+
+    ws.onclose = () => {
+      if (wsRef.current !== ws) {
+        return;
+      }
+      returnToPairing('Connection closed by server. Please pair again.');
     };
 
     ws.onerror = () => {
@@ -594,7 +652,7 @@ export default function App() {
       }
 
       await AsyncStorage.setItem(STORAGE_REMEMBERED_KEY, '1');
-      await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, ip.trim());
+      await AsyncStorage.setItem(STORAGE_LAST_IP_KEY, normalizeServerAddress(ip.trim()));
       setIsDeviceRemembered(true);
       await upsertLinkedDevice(ip.trim(), true);
       return true;
@@ -706,10 +764,8 @@ export default function App() {
       return;
     }
 
-    // Send text and Enter separately so Gemini treats this as typing + submit,
-    // not as a single pasted multiline block.
-    wsRef.current.send(prepared);
-    wsRef.current.send('\r');
+    // Send content + \r\n as an explicit "submit" signal for the bridge server.
+    wsRef.current.send(`${prepared}\r\n`);
     setChatInput('');
   };
 
@@ -733,7 +789,7 @@ export default function App() {
                 <TextInput
                   value={ip}
                   onChangeText={setIp}
-                  placeholder="IP Address"
+                  placeholder="Server address or ngrok URL"
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={styles.input}
@@ -758,7 +814,7 @@ export default function App() {
                     <Text style={styles.pastDevicesTitle}>Past linked devices</Text>
                     {linkedDevices.map((linkedDevice) => (
                       <Pressable
-                        key={linkedDevice.ip}
+                        key={linkedDevice.address}
                         style={styles.pastDeviceItem}
                         onPress={() => {
                           void usePastLinkedDevice(linkedDevice);
@@ -766,12 +822,12 @@ export default function App() {
                         disabled={isPairing}
                       >
                         <View style={styles.pastDeviceTextWrap}>
-                          <Text style={styles.pastDeviceIp}>{linkedDevice.ip}</Text>
+                          <Text style={styles.pastDeviceIp}>{linkedDevice.address}</Text>
                           <Text style={styles.pastDeviceMeta}>
                             {linkedDevice.remembered ? 'Remembered' : 'PIN required'}
                           </Text>
                         </View>
-                        {connectingDeviceIp === linkedDevice.ip ? (
+                        {connectingDeviceIp === linkedDevice.address ? (
                           <ActivityIndicator color="#111" />
                         ) : null}
                       </Pressable>
@@ -870,6 +926,9 @@ export default function App() {
                 onChangeText={setChatInput}
                 placeholder="Send message..."
                 style={styles.messageInput}
+                onSubmitEditing={sendMessage}
+                returnKeyType="send"
+                submitBehavior="submit"
               />
               <Pressable style={styles.sendButton} onPress={sendMessage}>
                 <Text style={styles.sendButtonText}>Send</Text>

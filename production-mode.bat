@@ -4,7 +4,7 @@ setlocal
 set "ROOT=%~dp0"
 set "SERVER_DIR=%ROOT%bridge-server"
 
-echo [PROD] Starting Bridge Server + ngrok tunnel...
+echo [PROD] Starting Bridge Server with ngrok tunnel...
 
 if not exist "%SERVER_DIR%\package.json" (
   echo [ERROR] Missing bridge-server\package.json
@@ -28,14 +28,8 @@ if errorlevel 1 (
 )
 
 echo [PROD] Opening Bridge Server window on port 8080...
-start "Bridge Server (prod)" cmd /k "cd /d ""%SERVER_DIR%"" && set PORT=8080 && npm run build && npm run start"
+start "Bridge Server (prod)" cmd /k "cd /d ""%SERVER_DIR%"" && set ""PORT=8080"" && set ""ENABLE_NGROK=1"" && npm run build && npm run start"
 
-timeout /t 3 /nobreak >nul
-
-echo [PROD] Opening ngrok tunnel window...
-start "ngrok tunnel" cmd /k "ngrok http 8080"
-
-echo [PROD] ngrok inspector will be at http://127.0.0.1:4040
-start "" "http://127.0.0.1:4040"
+echo [PROD] The Bridge Server window will print the ngrok public URL when ready.
 
 endlocal

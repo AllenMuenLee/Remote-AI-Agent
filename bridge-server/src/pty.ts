@@ -14,6 +14,7 @@ interface Session {
 class PtyManager {
   private sessions: Map<string, Session> = new Map();
   private hostLineBuffers: Map<string, string> = new Map();
+  private readonly WINDOWS_SUBMIT_DELAY_MS = 150;
   private readonly STATUS_CONTROL_C_EXIT = -1073741510;
 
   private sessionLabel(session: Session): string {
@@ -43,14 +44,45 @@ class PtyManager {
   }
 
   private normalizeInputForPty(raw: string): string {
-    // Drop control characters that can unexpectedly terminate/interrupt the process.
-    const withoutDangerousControls = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+    // Keep standard whitespace including \r and \n. 
+    // Stripping ALL controls might break some terminal interactions.
+    // We only strip the most dangerous ones.
+    const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, (match) => {
+      return (match === '\r' || match === '\n' || match === '\t') ? match : '';
+    });
 
-    // On Windows pseudo terminals, carriage return is the most reliable Enter key input.
+    // On Windows, Gemini CLI in a PTY usually expects \r (Carriage Return) as the submit key.
     if (process.platform === 'win32') {
-      return withoutDangerousControls.replace(/\r?\n/g, '\r');
+      // If we got \r\n, treat it as a single submit action.
+      // Otherwise, convert any lone \n to \r.
+      return cleaned.replace(/\r\n/g, '\r').replace(/\n/g, '\r');
     }
-    return withoutDangerousControls;
+
+    return cleaned;
+  }
+
+  private writeInputToPty(session: Session, input: string) {
+    if (process.platform !== 'win32' || !input.includes('\r')) {
+      session.ptyProcess.write(input);
+      return;
+    }
+
+    // Gemini's Windows TUI treats text+\r in one PTY write like pasted input.
+    // Type the text first, then press Enter after a short keyboard-like pause.
+    const pieces = input.split('\r');
+    pieces.forEach((piece, index) => {
+      if (piece.length > 0) {
+        session.ptyProcess.write(piece);
+      }
+
+      if (index < pieces.length - 1) {
+        setTimeout(() => {
+          if (this.sessions.get(session.id) === session) {
+            session.ptyProcess.write('\r');
+          }
+        }, this.WINDOWS_SUBMIT_DELAY_MS);
+      }
+    });
   }
 
   public createSession(projectId: string, agent: string): string {
@@ -68,11 +100,11 @@ class PtyManager {
     // Determine the command and arguments. For Windows, we use powershell/cmd to spawn the agent.
     // Assuming 'gemini' or 'codex' are available in PATH.
     // Using powershell or cmd might be necessary to resolve the global npm binaries.
-    // Actually, node-pty can spawn them directly if they are in PATH, but .cmd extension is often needed on Windows.
-    const command = process.platform === 'win32' ? `${agent}.cmd` : agent;
+    const command = process.platform === 'win32' ? 'cmd.exe' : agent;
+    const args = process.platform === 'win32' ? ['/c', agent] : [];
 
-    const ptyProcess = pty.spawn(command, [], {
-      name: 'xterm-color',
+    const ptyProcess = pty.spawn(command, args, {
+      name: 'vt100',
       cols: 80,
       rows: 24,
       cwd: project.path,
@@ -135,7 +167,7 @@ class PtyManager {
         if (normalizedInput.length === 0) {
           return;
         }
-        session.ptyProcess.write(normalizedInput);
+        this.writeInputToPty(session, normalizedInput);
       });
       ws.on('close', () => {
         console.log(`[SESSION ${this.sessionLabel(session)}] client disconnected`);
