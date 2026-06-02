@@ -48,7 +48,7 @@ class PtyManager {
     // Stripping ALL controls might break some terminal interactions.
     // We only strip the most dangerous ones.
     const cleaned = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, (match) => {
-      return (match === '\r' || match === '\n' || match === '\t') ? match : '';
+      return (match === '\u0003' || match === '\r' || match === '\n' || match === '\t') ? match : '';
     });
 
     // On Windows, Gemini CLI in a PTY usually expects \r (Carriage Return) as the submit key.
